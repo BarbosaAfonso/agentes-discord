@@ -2,7 +2,16 @@ from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from bot.core.models import Event
-from bot.core.swim_hours import format_hours, hours_decimal, monthly_report
+from bot.core.swim_hours import (
+    cancelled_title,
+    format_hours,
+    format_report,
+    hours_decimal,
+    monthly_report,
+    substitute_name,
+    substituted_title,
+    swim_events_on_day,
+)
 
 LISBON = ZoneInfo("Europe/Lisbon")
 
@@ -94,3 +103,62 @@ def test_ignores_non_swim_and_other_months():
         make_event("Natação · Aula", date(2026, 11, 30), time(17, 45), time(21, 30)),
     ]
     assert monthly_report(events, 2026, 12).total == timedelta()
+
+
+def test_swim_events_on_day_filters_by_block():
+    day = date(2026, 12, 3)
+    events = [
+        make_event("Natação · Aula (bloco 2)", day, time(20, 15), time(21, 0)),
+        make_event("Natação · Aula (bloco 1)", day, time(19, 15), time(20, 0)),
+        make_event("Uni · AED [T1]", day, time(9, 0), time(11, 0)),
+        make_event("Natação · Aula", date(2026, 12, 4), time(17, 45), time(21, 30)),
+    ]
+    assert [e.title for e in swim_events_on_day(events, day)] == [
+        "Natação · Aula (bloco 1)",
+        "Natação · Aula (bloco 2)",
+    ]
+    assert [e.title for e in swim_events_on_day(events, day, block=2)] == [
+        "Natação · Aula (bloco 2)"
+    ]
+
+
+def test_title_marks():
+    assert cancelled_title("Natação · Aula") == "Natação · Aula CANCELADA"
+    title = substituted_title("Natação · Aula (bloco 1)", " João ")
+    assert title == "Natação · Aula (bloco 1) SUBST: João"
+    event = make_event(title, date(2026, 12, 3), time(19, 15), time(20, 0))
+    assert substitute_name(event) == "João"
+
+
+def test_format_report():
+    events = [
+        make_event("Natação · Aula (bloco 1) SUBST: João", date(2026, 12, 3), time(19, 15), time(20, 0)),
+        make_event("Natação · Aula (bloco 2) CANCELADA", date(2026, 12, 3), time(20, 15), time(21, 0)),
+        make_event("Natação · Aula", date(2026, 12, 4), time(17, 45), time(21, 30)),
+        make_event("Natação · Aula", date(2026, 12, 25), time(17, 45), time(21, 30)),
+    ]
+    text = format_report(monthly_report(events, 2026, 12))
+    assert text == (
+        "**Natação · dezembro 2026**\n"
+        "Total: **4h30** (4,50 h) · 2 aulas\n"
+        "Feriados excluídos: 25/12 Natal\n"
+        "Canceladas: 03/12 (bloco 2)\n"
+        "A pagar a substitutos:\n"
+        "- João: 0h45 (03/12 (bloco 1))"
+    )
+
+
+def test_all_day_swim_event_is_ignored():
+    day = date(2026, 12, 9)
+    all_day = Event(
+        title="Natação · Torneio",
+        start=datetime.combine(day, time.min, LISBON),
+        end=datetime.combine(day + timedelta(days=1), time.min, LISBON),
+        all_day=True,
+    )
+    timed = make_event("Natação · Aula", day, time(17, 45), time(21, 30))
+    report = monthly_report([all_day, timed], 2026, 12)
+
+    assert report.total == timedelta(hours=3, minutes=45)
+    assert report.ignored_all_day == [all_day]
+    assert "Ignorados (dia inteiro): 09/12" in format_report(report)
