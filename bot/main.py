@@ -32,7 +32,7 @@ class AgentBot(commands.Bot):
 
 def main() -> None:
     settings = load_settings()
-    AgentBot(settings).run(settings.discord_token)
+    AgentBot(settings).run(settings.discord_token, root_logger=True)
 
 
 if __name__ == "__main__":
