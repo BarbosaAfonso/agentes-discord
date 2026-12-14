@@ -1,13 +1,17 @@
-import threading
 from datetime import date, datetime, time, tzinfo
 from pathlib import Path
 
+import google_auth_httplib2
+import httplib2
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 
 from bot.config import CALENDAR_SCOPES
 from bot.core.models import Event
+
+HTTP_TIMEOUT_SECONDS = 20
+NUM_RETRIES = 2
 
 
 def _parse_boundary(value: dict, tz: tzinfo) -> tuple[datetime, bool]:
@@ -33,10 +37,9 @@ class CalendarClient:
         self._token_file = token_file
         self._calendar_id = calendar_id
         self._tz = tz
-        # httplib2 is not thread-safe and calls run in worker threads.
-        self._lock = threading.Lock()
+        self._credentials = self._load_credentials()
         self._service = build(
-            "calendar", "v3", credentials=self._load_credentials(), cache_discovery=False
+            "calendar", "v3", credentials=self._credentials, cache_discovery=False
         )
 
     def _load_credentials(self) -> Credentials:
@@ -52,41 +55,44 @@ class CalendarClient:
             self._token_file.write_text(credentials.to_json(), encoding="utf-8")
         return credentials
 
+    def _execute(self, request) -> dict:
+        # httplib2.Http is not thread-safe, so every call gets its own connection.
+        http = google_auth_httplib2.AuthorizedHttp(
+            self._credentials, http=httplib2.Http(timeout=HTTP_TIMEOUT_SECONDS)
+        )
+        return request.execute(http=http, num_retries=NUM_RETRIES)
+
     def list_events(self, start: datetime, end: datetime) -> list[Event]:
         events: list[Event] = []
         page_token = None
-        with self._lock:
-            while True:
-                response = (
-                    self._service.events()
-                    .list(
-                        calendarId=self._calendar_id,
-                        timeMin=start.isoformat(),
-                        timeMax=end.isoformat(),
-                        singleEvents=True,
-                        orderBy="startTime",
-                        pageToken=page_token,
-                    )
-                    .execute()
+        while True:
+            response = self._execute(
+                self._service.events().list(
+                    calendarId=self._calendar_id,
+                    timeMin=start.isoformat(),
+                    timeMax=end.isoformat(),
+                    singleEvents=True,
+                    orderBy="startTime",
+                    pageToken=page_token,
                 )
-                events.extend(
-                    to_event(item, self._tz)
-                    for item in response.get("items", [])
-                    if item.get("status") != "cancelled"
-                )
-                page_token = response.get("nextPageToken")
-                if not page_token:
-                    return events
+            )
+            events.extend(
+                to_event(item, self._tz)
+                for item in response.get("items", [])
+                if item.get("status") != "cancelled"
+            )
+            page_token = response.get("nextPageToken")
+            if not page_token:
+                return events
 
     def rename_event(self, event_id: str, new_title: str) -> Event:
         # With singleEvents=True the id belongs to a single occurrence,
         # so patching it never touches the rest of the series.
-        with self._lock:
-            raw = (
-                self._service.events()
-                .patch(calendarId=self._calendar_id, eventId=event_id, body={"summary": new_title})
-                .execute()
+        raw = self._execute(
+            self._service.events().patch(
+                calendarId=self._calendar_id, eventId=event_id, body={"summary": new_title}
             )
+        )
         return to_event(raw, self._tz)
 
     def create_event(
@@ -99,10 +105,7 @@ class CalendarClient:
         }
         if location:
             body["location"] = location
-        with self._lock:
-            raw = (
-                self._service.events()
-                .insert(calendarId=self._calendar_id, body=body)
-                .execute()
-            )
+        raw = self._execute(
+            self._service.events().insert(calendarId=self._calendar_id, body=body)
+        )
         return to_event(raw, self._tz)
