@@ -8,6 +8,7 @@ class Event:
     start: datetime
     end: datetime
     id: str | None = None
+    all_day: bool = False
 
     def __post_init__(self) -> None:
         if self.start.tzinfo is None or self.end.tzinfo is None:
